@@ -3,34 +3,82 @@
 // ==========================================
 const GAS_API_URL = "https://script.google.com/macros/s/AKfycbxEzdHaZDIUjGiDP-03EJKKAZDq0fe_OUAPk3cuwfqo4wba7nQHrtPxxRR3RoCCZJG0wQ/exec";
 
-// 🟢 CORS/302リダイレクト制限を回避する通信関数
-function fetchJSONP(url) {
+// 🟢 CORS/302リダイレクト制限を回避する通信関数（タイムアウト付き）
+function fetchJSONP(url, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const callbackName = "jsonp_cb_" + Math.random().toString(36).substring(2, 15);
     const script = document.createElement("script");
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("通信がタイムアウトしました"));
+    }, timeoutMs);
+
+    function cleanup() {
+      clearTimeout(timer);
+      if (script.parentNode) document.body.removeChild(script);
+      delete window[callbackName];
+    }
 
     const delimiter = url.includes("?") ? "&" : "?";
     script.src = `${url}${delimiter}callback=${callbackName}`;
 
     window[callbackName] = (data) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve(data);
-      document.body.removeChild(script);
-      delete window[callbackName];
     };
 
     script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new Error("通信エラーが発生しました"));
-      document.body.removeChild(script);
-      delete window[callbackName];
     };
 
     document.body.appendChild(script);
   });
 }
 
+// POST処理を直列化（排他）し、レスポンスを必ず検証する
+let saveQueue = Promise.resolve();
+
+function postToGAS(payload) {
+  const task = async () => {
+    const res = await fetch(GAS_API_URL, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      throw new Error(`サーバーエラー (HTTP ${res.status})`);
+    }
+    const text = await res.text();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new Error("サーバーからの応答を解析できませんでした");
+    }
+    if (json && json.error) {
+      throw new Error(json.error);
+    }
+    return json;
+  };
+
+  // 直前の保存が終わってから次の保存を実行する
+  const next = saveQueue.then(task, task);
+  saveQueue = next.catch(() => {});
+  return next;
+}
+
 // アプリのグローバル状態
 let templates = [];
 let currentItems = [];
+let currentMeta = null;
 let editingTemplateItems = [];
 
 const CATEGORY_ORDER = ["琴晴", "穂香", "遥菜", "ママ", "パパ", "共通"];
@@ -103,12 +151,10 @@ async function addSingleItemToList() {
 
   // GAS（スプレッドシート）へ保存
   try {
-    await fetch(GAS_API_URL, {
-      method: "POST",
-      body: JSON.stringify({ action: "save_trip_list", items: currentItems })
-    });
+    await postToGAS({ action: "save_trip_list", items: currentItems });
   } catch (err) {
-    console.error("個別追加保存エラー:", err);
+    console.error("保存エラー:", err);
+    alert("スプレッドシートへの保存に失敗しました: " + err.message);
   }
 }
 
@@ -182,6 +228,26 @@ function setupTabEvents() {
     }
   });
 }
+
+// ==========================================
+// 作成条件・作成日時の表示
+// ==========================================
+function renderConditionMeta(meta) {
+  const conditionContainer = document.getElementById("generated-condition-text");
+  const conditionDetails = document.getElementById("condition-details");
+  const conditionCreatedAt = document.getElementById("condition-created-at");
+  if (!conditionContainer || !conditionDetails || !conditionCreatedAt) return;
+
+  if (!meta || !meta.templates || meta.templates.length === 0) {
+    conditionContainer.classList.add("hidden");
+    return;
+  }
+
+  conditionDetails.textContent = `【条件】${meta.templates.join(" + ")}（${meta.nights}泊 ${meta.nights + 1}日）`;
+  conditionCreatedAt.textContent = meta.created_at ? `作成日: ${meta.created_at}` : "";
+  conditionContainer.classList.remove("hidden");
+}
+
 // ==========================================
 // 1. スプレッドシートからテンプレート取得
 // ==========================================
@@ -221,26 +287,42 @@ async function loadTemplates() {
 async function fetchCurrentList() {
   try {
     const data = await fetchJSONP(`${GAS_API_URL}?action=get_trip_list`);
-    let fetchedItems = Array.isArray(data) ? data : [];
+    if (data && data.error) {
+      throw new Error(data.error);
+    }
+
+    // 新形式 { items, meta } と旧形式 [...] の両方に対応
+    const fetchedItems = Array.isArray(data)
+      ? data
+      : (data && Array.isArray(data.items) ? data.items : null);
+
+    if (fetchedItems === null) {
+      throw new Error("リストデータの形式が不正です");
+    }
+
+    currentMeta = (!Array.isArray(data) && data.meta) ? data.meta : null;
 
     fetchedItems.sort((a, b) => {
       let indexA = CATEGORY_ORDER.indexOf(a.category);
       let indexB = CATEGORY_ORDER.indexOf(b.category);
-
       if (indexA === -1) indexA = 999;
       if (indexB === -1) indexB = 999;
-
-      if (indexA !== indexB) {
-        return indexA - indexB;
-      }
+      if (indexA !== indexB) return indexA - indexB;
       return (a.sort_order || 0) - (b.sort_order || 0);
     });
 
     currentItems = fetchedItems;
     renderChecklist();
+    renderConditionMeta(currentMeta);
     updateProgress();
   } catch (err) {
     console.error("リスト取得エラー:", err);
+    if (listContainer) {
+      listContainer.innerHTML = `
+        <div class="bg-rose-50 text-rose-600 rounded-2xl p-6 text-center border border-rose-200 text-sm">
+          リストの読み込みに失敗しました: ${err.message}
+        </div>`;
+    }
   }
 }
 
@@ -288,6 +370,7 @@ async function generateListFromTemplates() {
           }
         } else {
           mergedMap.set(key, {
+            id: "gen_" + Date.now() + "_" + tplIndex + "_" + (Number(item.sort_order) || 0),
             category: item.category || "共通",
             item_name: item.item_name,
             quantity: computedQuantity,
@@ -301,20 +384,20 @@ async function generateListFromTemplates() {
 
     const newTripList = Array.from(mergedMap.values());
 
-    const res = await fetch(GAS_API_URL, {
-      method: "POST",
-      body: JSON.stringify({ action: "save_trip_list", items: newTripList })
+    const now = new Date();
+    const formattedDate = `${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, "0")}/${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+
+    const meta = {
+      templates: selectedTemplateNames,
+      nights: nights,
+      created_at: formattedDate
+    };
+
+    await postToGAS({
+      action: "save_trip_list",
+      items: newTripList,
+      meta: meta
     });
-
-    const resData = await res.json();
-    if (resData.error) throw new Error(resData.error);
-
-    const conditionContainer = document.getElementById("generated-condition-text");
-    const conditionDetails = document.getElementById("condition-details");
-    if (conditionContainer && conditionDetails) {
-      conditionDetails.textContent = `【条件】${selectedTemplateNames.join(" + ")}（${nights}泊 ${nights + 1}日）`;
-      conditionContainer.classList.remove("hidden");
-    }
 
     await fetchCurrentList();
 
@@ -408,10 +491,12 @@ function renderChecklist() {
         renderChecklist();
         updateProgress();
         
-        await fetch(GAS_API_URL, {
-          method: "POST",
-          body: JSON.stringify({ action: "save_trip_list", items: currentItems })
-        });
+        try {
+          await postToGAS({ action: "save_trip_list", items: currentItems });
+        } catch (err) {
+          console.error("保存エラー:", err);
+          alert("スプレッドシートへの保存に失敗しました: " + err.message);
+        }
       }
     });
   });
@@ -424,10 +509,12 @@ function renderChecklist() {
       renderChecklist();
       updateProgress();
 
-      await fetch(GAS_API_URL, {
-        method: "POST",
-        body: JSON.stringify({ action: "save_trip_list", items: currentItems })
-      });
+      try {
+        await postToGAS({ action: "save_trip_list", items: currentItems });
+      } catch (err) {
+        console.error("保存エラー:", err);
+        alert("スプレッドシートへの保存に失敗しました: " + err.message);
+      }
     });
   });
 }
